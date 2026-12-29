@@ -123,12 +123,34 @@ def make_llm(temperature: float | None = None, max_tokens: int = 3000):
 
 
 # ------------------------------------------------------------------ sidebar
+def _store_key() -> None:
+    """Move the typed key out of the text box, so the box (and the web page) no longer contains it."""
+    st.session_state["user_key"] = (st.session_state.get("key_entry") or "").strip()
+    st.session_state["key_entry"] = ""
+
+
+def _remove_key() -> None:
+    st.session_state["user_key"] = ""
+
+
+def _key_box() -> None:
+    if (st.session_state.get("user_key") or "").strip():
+        st.success("Your key is added and hidden", icon="🔒")
+        st.button("Remove key", on_click=_remove_key, width="stretch")
+        return
+    # No "show password" eye while typing either.
+    st.html('<style>.st-key-key_entry [data-testid="stTextInputRootElement"] button,'
+            '.st-key-key_entry [data-baseweb="input"] button{display:none !important}</style>')
+    st.text_input("Groq API key", type="password", key="key_entry", placeholder="Paste your key, then press Enter",
+                  on_change=_store_key, autocomplete="off",
+                  help="Kept only in this browser session's memory. Never written to disk or logs.")
+
+
 def sidebar_settings() -> None:
     if st.session_state.get("model_choice") not in (None, *MODELS, CUSTOM):
         st.session_state.pop("model_choice")
     with st.sidebar.expander("🔑 AI settings", expanded=not get_api_key()):
-        st.text_input("Groq API key", type="password", key="user_key", placeholder="gsk_…",
-                      help="Kept only in this browser session's memory. Never written to disk or logs.")
+        _key_box()
         st.selectbox("Model", MODELS + [CUSTOM], key="model_choice", format_func=lambda m: MODEL_LABELS.get(m, m))
         if st.session_state.get("model_choice") == CUSTOM:
             st.text_input("Custom model id", key="custom_model", placeholder="e.g. openai/gpt-oss-120b")
