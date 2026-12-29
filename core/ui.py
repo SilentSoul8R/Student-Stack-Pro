@@ -50,6 +50,9 @@ section[data-testid="stSidebar"] .st-key-nav [role="radiogroup"] label:has(input
 section[data-testid="stSidebar"] .st-key-nav [role="radiogroup"]>div{width:100%}
 section[data-testid="stSidebar"] .st-key-nav [role="radiogroup"] label>div:not(:has([data-testid="stMarkdownContainer"])),
 section[data-testid="stSidebar"] .st-key-nav [role="radiogroup"] label>div>div:not([data-testid="stMarkdownContainer"]):not(:has([data-testid="stMarkdownContainer"])){display:none}
+/* the API key can never be revealed on screen: no "show password" eye */
+.st-key-user_key [data-testid="stTextInputRootElement"] button{display:none !important}
+.st-key-user_key input::-ms-reveal{display:none}
 [class*="st-key-card_"] h3{font-size:1.12rem;padding:0}
 div.stButton>button,div.stDownloadButton>button{transition:transform .12s ease,box-shadow .12s ease}
 div.stButton>button:hover:enabled{transform:translateY(-1px);box-shadow:0 4px 12px rgba(79,70,229,.18)}
