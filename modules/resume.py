@@ -1,9 +1,10 @@
+import json
 import uuid
 
 import streamlit as st
 import streamlit.components.v1 as components
 
-from core import llm, ui
+from core import llm, ui, utils
 from core import resume_render as rr
 
 PERSONAL = [("name", "Full name"), ("title", "Professional title"), ("email", "Email"), ("phone", "Phone"),
@@ -74,7 +75,7 @@ def _coerce(data, old=None):
             if not isinstance(it, dict):
                 continue
             ent = {k: _txt(it.get(k, "")) for k, _, _ in fields}
-            ent["id"] = prev[i]["id"] if len(prev) == len(items) else _new_id()
+            ent["id"] = prev[i]["id"] if len(prev) == len(items) and prev[i].get("id") else _new_id()
             r[sec].append(ent)
     return r
 
@@ -117,30 +118,61 @@ def _clean_for_ai(r):
         s: [{k: v for k, v in e.items() if k != "id"} for e in r[s]] for s in SECTIONS}
 
 
-def _polish(r, job):
-    import json
+def _polish(r, job, say):
     raw = llm.single(
         "Executive Resume Writer", "Rewrite resumes so they win interviews",
         "A recruiter-turned-writer: strong verbs, quantified impact, ATS-friendly keywords, zero fluff, never invents facts.",
         "Improve this resume. Rewrite the summary (2-3 sentences) and every achievement bullet with strong action verbs "
         "and, only where the data already implies it, measurable impact. Keep ALL facts true — never invent employers, "
         "degrees, dates or numbers. Keep the same number of entries in the same order and the same keys. "
-        f"Target job (optional): {job or 'general'}.\nReturn ONLY the complete resume as JSON with the same structure "
+        f"Target job (optional): {job[:4000] or 'general'}.\nReturn ONLY the complete resume as JSON with the same structure "
         "(bullets as one string with newlines).\n\nRESUME JSON:\n" + json.dumps(_clean_for_ai(r), ensure_ascii=False),
-        "JSON.", temperature=0.3, max_tokens=3500)
-    return _coerce(llm.extract_json(raw), r)
+        "JSON.", temperature=0.3, max_tokens=3500, say=say, label="Rewriting for impact…")
+    return keep_facts(r, llm.extract_json(raw))
 
 
-def _import(text):
+def keep_facts(old, new):
+    """Take only better wording from the AI. Names, employers, dates, degrees and skills always stay yours."""
+    out = _with_ids(old)
+    if not isinstance(new, dict):
+        raise llm.LLMError("The AI answer was not in the expected format. Please try again.")
+    out["summary"] = _txt(new.get("summary")).strip() or old["summary"]
+    for sec, field in (("experience", "bullets"), ("education", "details"), ("projects", "bullets")):
+        items = new.get(sec)
+        if not isinstance(items, list) or len(items) != len(out[sec]):
+            continue  # an entry was added or dropped: keep the original section
+        for ent, it in zip(out[sec], items):
+            if isinstance(it, dict) and ent.get(field, "").strip() and _txt(it.get(field)).strip():
+                ent[field] = _txt(it[field]).strip()
+    return out
+
+
+def _read_file(f):
+    if f.name.lower().endswith(".pdf"):
+        return "\n\n".join(t for _, t in utils.read_pdf(f.getvalue()))
+    return utils.read_docx(f.getvalue())
+
+
+def _import(text, say):
     raw = llm.single(
         "Resume Parser", "Convert plain-text resumes into structured data",
         "A precise parser that never invents information.",
         'Extract this resume into JSON with keys: name, title, email, phone, location, links (newline string), summary, '
         'skills (newline string, format "Category: a, b"), certifications (newline string), experience '
         '[{role,company,location,start,end,bullets}], education [{degree,school,location,year,details}], '
-        'projects [{name,link,bullets}]. Use empty strings when unknown. Return ONLY JSON.\n\nRESUME TEXT:\n' + text[:9000],
-        "JSON.", temperature=0.1, max_tokens=3500)
+        'projects [{name,link,bullets}]. Use empty strings when unknown. Return ONLY JSON.\n\nRESUME TEXT:\n' + utils.split_text(text, 3000, llm.est_tokens)[0],
+        "JSON.", temperature=0.1, max_tokens=3500, say=say, label="Reading your resume…")
     return _coerce(llm.extract_json(raw))
+
+
+def _swap(new):
+    """Replace the whole resume, keeping the current one for Undo."""
+    st.session_state["_resume_undo"] = st.session_state["resume"]
+    st.session_state["resume_pending"] = _with_ids(new)
+
+
+def _undo():
+    st.session_state["resume_pending"] = st.session_state.pop("_resume_undo")
 
 
 def render():
@@ -153,19 +185,28 @@ def render():
         _push_to_widgets(pending)
     r = st.session_state["resume"]
 
-    c1, c2, c3 = st.columns([1, 1, 2])
-    if c1.button("Load sample data"):
-        st.session_state["resume_pending"] = _with_ids(SAMPLE)
-        st.rerun()
-    if c2.button("Clear all"):
-        st.session_state["resume_pending"] = _with_ids(_blank())
-        st.rerun()
-    with c3.expander("📥 Import from pasted resume text (AI)"):
-        pasted = st.text_area("Paste your old resume", height=140, label_visibility="collapsed")
-        if st.button("Fill the form from this text", disabled=not pasted.strip()) and ui.need_key():
-            with st.spinner("Reading your resume…"):
-                new = llm.safe_run(_import, pasted)
+    c1, c2, c4, c3 = st.columns([1, 0.8, 0.8, 2])
+    c1.button("Load sample data", on_click=_swap, args=(SAMPLE,), width="stretch")
+    c2.button("Clear all", on_click=_swap, args=(_blank(),), width="stretch")
+    c4.button("↩️ Undo", on_click=_undo, width="stretch", disabled=not st.session_state.get("_resume_undo"),
+              help="Go back to the version before the last sample, clear, import or AI polish")
+    with c3.expander("📥 Import an old resume (AI)"):
+        f = st.file_uploader("PDF or Word file", type=["pdf", "docx"], key="r_file")
+        pasted = st.text_area("…or paste the text", height=120, key="r_paste")
+        if st.button("Fill the form", disabled=not (f or pasted.strip())) and ui.need_key():
+            try:
+                source = _read_file(f) if f else pasted
+            except Exception as exc:  # noqa: BLE001
+                st.error(f"Couldn't read this file: {exc}")
+                source = ""
+            if f and not source.strip():
+                st.warning("No text found in the file. Paste the text instead.")
+            new = None
+            if source.strip():
+                with ui.working("Reading your resume…") as say:
+                    new = llm.safe_run(_import, source, say)
             if new:
+                st.session_state["_resume_undo"] = r
                 st.session_state["resume_pending"] = _with_ids(new)
                 st.rerun()
 
@@ -190,33 +231,35 @@ def render():
             r["certifications"] = _w(st.text_area, "Certifications — one per line", "r_certifications",
                                      r["certifications"], height=80)
         with tabs[4]:
-            template = st.radio("Template", ["modern", "classic"], horizontal=True,
+            template = ui.sticky(st.radio, "Template", "r_template", "modern", options=["modern", "classic"], horizontal=True,
                                 format_func=lambda x: "Modern (colour header)" if x == "modern" else "Classic (serif)")
-            accent = st.color_picker("Accent colour", "#4f46e5")
-            compact = st.toggle("Compact spacing (preview)")
+            accent = ui.sticky(st.color_picker, "Accent colour", "r_accent", "#4f46e5")
+            compact = ui.sticky(st.toggle, "Compact spacing", "r_compact", False, help="Fits more on one page (preview and PDF)")
             st.divider()
-            job = st.text_area("Target job description (optional)", height=90,
+            job = ui.sticky(st.text_area, "Target job description (optional)", "r_job", "", height=90,
                                placeholder="Paste a job ad to tailor keywords and emphasis")
             if st.button("✨ Polish with AI", type="primary") and ui.need_key():
-                with st.spinner("Rewriting for impact…"):
-                    new = llm.safe_run(_polish, r, job.strip())
+                with ui.working("Rewriting for impact…") as say:
+                    new = llm.safe_run(_polish, r, job.strip(), say)
                 if new:
+                    st.session_state["_resume_undo"] = _with_ids(r)
                     st.session_state["resume_pending"] = new
                     st.rerun()
-            st.caption("AI keeps your facts, improves wording. Always review before sending.")
+            st.caption("AI only rewrites your summary and bullet points; names, dates and skills are never touched. Review before sending.")
     with preview:
         components.html(rr.to_html(r, template, accent, compact), height=900, scrolling=True)
     st.divider()
     if not r["name"].strip():
         st.info("Enter your name to enable the downloads.")
         return
-    safe = r["name"].strip().replace(" ", "_")[:40]
+    safe = ui.safe_name(r["name"], "My")
+    data = _clean_for_ai(r)
     a, b, _ = st.columns([1, 1, 3])
     try:
-        a.download_button("⬇️ Download PDF", rr.to_pdf(r, template, accent), f"{safe}_Resume.pdf", "application/pdf",
-                          type="primary")
-        b.download_button("⬇️ Download Word", rr.to_docx(r, accent), f"{safe}_Resume.docx",
-                          "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        a.download_button("⬇️ Download PDF", ui.cached("resume_pdf", rr.to_pdf, data, template, accent, compact),
+                          f"{safe}_Resume.pdf", "application/pdf", type="primary", on_click="ignore", width="stretch")
+        b.download_button("⬇️ Download Word", ui.cached("resume_docx", rr.to_docx, data, accent), f"{safe}_Resume.docx",
+                          ui.DOCX, on_click="ignore", width="stretch")
     except Exception as exc:  # noqa: BLE001
         st.error(f"Couldn't build the file: {exc}")
-    st.caption("PDF uses standard fonts (Latin characters). Your data never leaves this session except AI requests to Groq.")
+    st.caption("English, Urdu and Arabic text all work in the PDF. Your data never leaves this session except AI requests to Groq.")

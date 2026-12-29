@@ -1,3 +1,5 @@
+import re
+
 import streamlit as st
 
 from core import llm, ui, utils
@@ -14,29 +16,40 @@ OUTPUTS = {
 LENGTHS = {"Short (~400 words)": 400, "Medium (~900 words)": 900, "Long (~1800 words)": 1800}
 
 
-def _run(topic, kind, custom, audience, words, web_ctx):
-    ctx = f"\n\nLIVE WEB SNIPPETS (use as evidence, do not invent beyond them):\n{web_ctx}" if web_ctx else ""
+def _run(topic, kind, custom, audience, words, snips, say):
+    web = "\n".join(f"[{i}] {t}: {b}" for i, (t, _, b) in enumerate(snips, 1))
+    evidence = f"\n\nLIVE WEB SNIPPETS (use as evidence, cite them as [1], [2]…):\n{web}" if web else ""
+    cite = ("Keep the [n] markers next to the facts they support. Do not write a sources list; it is added automatically."
+            if web else "Never invent citations or URLs.")
     steps = [
         dict(role="Senior Research Analyst", goal="Collect accurate, well-organised facts about the topic",
              backstory="A meticulous analyst who separates solid facts from speculation and labels uncertainty.",
-             task=f"Research the topic: {topic}.{ctx}\nProduce structured research notes: definitions, key facts, "
+             task=f"Research the topic: {topic}.{evidence}\nProduce compact research notes: definitions, key facts, "
                   "timeline, stakeholders, data points you are confident about, competing viewpoints and open "
                   "questions. Mark anything uncertain as (unverified). Never fabricate statistics or sources.",
-             expected="Organised research notes in Markdown."),
+             expected="Organised research notes in Markdown.", max_tokens=1900, label="1/3 · Researcher is collecting facts…"),
         dict(role="Critical Reviewer", goal="Strengthen the research by removing errors and filling gaps",
              backstory="An editor with a fact-checking mindset who hates unsupported claims.",
-             task="Review the research notes. Remove or flag weak claims, resolve contradictions, note gaps and "
-                  f"propose a logical outline for this deliverable: {OUTPUTS[kind]}.",
-             expected="Verified notes plus a clear outline."),
+             task="Review the research notes. Remove or flag weak claims, resolve contradictions, note gaps, and return the "
+                  f"corrected notes plus a logical outline for this deliverable: {OUTPUTS[kind]}. {cite}",
+             expected="Verified notes plus a clear outline.", max_tokens=1900, label="2/3 · Reviewer is checking the notes…"),
         dict(role="Professional Writer", goal="Deliver a polished final document",
              backstory="A writer who turns complex research into clear, engaging prose for the right audience.",
              task=f"Write {OUTPUTS[kind]}. Topic: {topic}. Audience: {audience}. Target length: about {words} words. "
-                  f"Extra instructions: {custom or 'none'}. Use Markdown headings and bullets where useful. "
-                  "If web snippets were provided, end with a 'Sources' list using only those URLs. "
-                  "Never invent citations or URLs.",
-             expected="The final Markdown document."),
+                  f"Extra instructions: {custom or 'none'}. Use Markdown headings and bullets where useful. {cite}",
+             expected="The final Markdown document.", max_tokens=4000, label="3/3 · Writer is writing the final version…"),
     ]
-    return llm.run_crew(steps, max_tokens=4000)
+    return add_sources(llm.run_crew(steps, say=say), snips)
+
+
+def add_sources(text, snips):
+    """List the real links behind the [n] markers. Built from the search results, so links are never made up."""
+    if not snips:
+        return text
+    used = {int(n) for n in re.findall(r"\[(\d{1,2})\]", text)}
+    rows = [(i, t, u) for i, (t, u, _) in enumerate(snips, 1) if i in used] or \
+        [(i, t, u) for i, (t, u, _) in enumerate(snips, 1)]
+    return text + "\n\n## Sources\n\n" + "\n".join(f"- ({i}) {t}: {u}" for i, t, u in rows)
 
 
 def render():
@@ -54,25 +67,20 @@ def render():
                        placeholder="e.g. Focus on economic impact, include a comparison table, formal tone")
     if st.button("🚀 Run research crew", type="primary", disabled=not topic.strip()):
         if ui.need_key():
-            web_ctx = ""
-            if use_web:
-                snips = utils.web_snippets(topic)
-                web_ctx = "\n".join(f"- {t} ({u}): {b}" for t, u, b in snips)
-                if not snips:
-                    st.warning("Web search returned nothing — continuing with the model's own knowledge.")
-            with st.spinner("Agents are researching, reviewing and writing…"):
+            snips = []
+            with ui.working("Starting the research crew…") as say:
+                if use_web:
+                    say("Searching the web…")
+                    snips = utils.web_snippets(topic)
                 out = llm.safe_run(_run, topic.strip(), kind, custom.strip(), audience.strip() or "general readers",
-                                   LENGTHS[length], web_ctx)
+                                   LENGTHS[length], snips, say)
+            if use_web and not snips:
+                st.warning("Web search returned nothing, so this uses the model's own knowledge.")
             if out:
                 st.session_state["research_out"] = dict(topic=topic.strip(), text=out)
     res = st.session_state.get("research_out")
     if res:
         st.divider()
-        st.markdown(res["text"])
-        d1, d2, d3, _ = st.columns([1, 1, 1, 2])
-        pdf = utils.safe_pdf(res["text"], res["topic"])
-        d1.download_button("⬇️ PDF", pdf, "research.pdf", "application/pdf", disabled=not pdf, type="primary")
-        d2.download_button("⬇️ Markdown", res["text"], "research.md", "text/markdown")
-        d3.download_button("⬇️ Word (.docx)", utils.md_to_docx(res["text"], res["topic"]), "research.docx",
-                           "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
-        st.caption("AI can make mistakes — verify important facts, especially without web search.")
+        ui.exports(res["text"], res["topic"], "research")
+        ui.show_md(res["text"])
+        st.caption("AI can make mistakes. Verify important facts, especially without web search.")

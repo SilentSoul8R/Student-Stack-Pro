@@ -1,4 +1,4 @@
-from datetime import time
+from datetime import date, time
 
 import pandas as pd
 import streamlit as st
@@ -24,7 +24,7 @@ def _editor(key, saved_key, init_key, default, **cfg):
     if key not in st.session_state:  # fresh widget: first visit, or we came back from another tool
         saved = st.session_state.get(saved_key)
         st.session_state[init_key] = default.copy() if saved is None else pd.DataFrame(saved, columns=default.columns)
-    df = st.data_editor(st.session_state[init_key], num_rows="dynamic", use_container_width=True, key=key, **cfg)
+    df = st.data_editor(st.session_state[init_key], num_rows="dynamic", width="stretch", key=key, **cfg)
     st.session_state[saved_key] = json.loads(df.to_json(orient="records"))
     return df
 
@@ -56,19 +56,18 @@ def _parse_tasks(df, errors):
         title = _clean(r.get("Title"))
         if not title:
             continue
-        try:
-            hrs = float(r.get("Hours"))
-            sess = int(float(r.get("Session") or 60))
-        except (TypeError, ValueError):
-            errors.append(f"Task row {i + 1} ignored (hours/session must be numbers).")
+        hrs, sess = (pd.to_numeric(r.get(k), errors="coerce") for k in ("Hours", "Session"))
+        if pd.isna(hrs) or hrs <= 0:
+            errors.append(f"“{title}” ignored: enter its hours per week.")
             continue
+        sess = 60 if pd.isna(sess) else int(sess)
         pr = _clean(r.get("Priority")) or "Medium"
         out.append(dict(title=title, minutes=int(round(hrs * 60)), priority=pr if pr in sc.PRIO else "Medium",
                         session=max(sess, 20)))
-    return out
+    return sc.merge_tasks(out)
 
 
-def _ai_plan(fixed, tasks, days, ws, we, buffer, prefs):
+def _ai_plan(fixed, tasks, days, ws, we, buffer, prefs, say):
     fixed_txt = "\n".join(f"- {b['day']} {sc.fmt(b['start'])}-{sc.fmt(b['end'])} {b['title']}" for b in fixed) or "none"
     task_txt = "\n".join(f"- \"{t['title']}\": {t['minutes'] / 60:.1f} h/week, priority {t['priority']}, "
                          f"sessions of about {t['session']} min" for t in tasks)
@@ -79,9 +78,8 @@ def _ai_plan(fixed, tasks, days, ws, we, buffer, prefs):
         f"Keep at least {buffer} min gap between blocks. Never overlap fixed commitments.\n"
         f"FIXED:\n{fixed_txt}\nTASKS:\n{task_txt}\nPREFERENCES: {prefs or 'none'}\n"
         'Return ONLY a JSON array, no fences: [{"day":"Mon","start":"16:00","end":"17:00","title":"exact task title"}]',
-        "A JSON array of blocks.", temperature=0.2, max_tokens=3000)
-    data = llm.extract_json(raw)
-    return data.get("blocks", []) if isinstance(data, dict) else data
+        "A JSON array of blocks.", temperature=0.2, max_tokens=3000, say=say, label="AI is planning your week…")
+    return llm.json_items(raw, "blocks", "schedule", "timetable")
 
 
 def render():
@@ -92,7 +90,7 @@ def render():
                        column_config=dict(Day=st.column_config.SelectboxColumn(options=sc.DAYS, required=True),
                                           Start=st.column_config.TextColumn(help="HH:MM, 24h (or 9:00 AM)"),
                                           End=st.column_config.TextColumn(help="HH:MM")))
-    st.markdown("**2 · Flexible tasks** (hours per week to place)")
+    st.markdown("**2 · Flexible tasks** (hours per week to fit in)")
     task_df = _editor("tt_tasks", "_tt_tasks_saved", "_tt_tasks_init", TASKS_DEFAULT,
                       column_config=dict(Hours=st.column_config.NumberColumn("Hours/week", min_value=0.5, max_value=40, step=0.5),
                                          Priority=st.column_config.SelectboxColumn(options=list(sc.PRIO)),
@@ -126,21 +124,31 @@ def render():
             return
         fixed = _parse_fixed(fixed_df, days, errors)
         tasks = _parse_tasks(task_df, errors)
+        moved: list[str] = []
         if lunch:
             a, b = sc.to_min(ls_t), sc.to_min(le_t)
             if b > a:
-                fixed += [dict(day=d, start=a, end=b, title="Lunch", cat="break") for d in days]
+                for d in days:
+                    meal = sc.place_break(fixed, d, a, b)
+                    if meal is None:
+                        errors.append(f"No free time for lunch on {d}.")
+                        continue
+                    if meal["start"] != a:
+                        moved.append(f"{d} {sc.fmt(meal['start'])}")
+                    fixed.append(meal)
+            else:
+                errors.append("Lunch ignored: it must end after it starts.")
         clash = sc.find_conflicts(fixed)
         placed: list[dict] = []
         todo = tasks
-        notes = []
+        notes = [f"Lunch moved to avoid a class: {', '.join(moved)}."] if moved else []
         if mode.startswith("🤖") and tasks and llm.get_api_key():
-            with st.spinner("AI is planning your week…"):
-                raw = llm.safe_run(_ai_plan, fixed, tasks, days, ws, we, buffer, prefs)
+            with ui.working("AI is planning your week…") as say:
+                raw = llm.safe_run(_ai_plan, fixed, tasks, days, ws, we, buffer, prefs, say)
             if raw:
-                placed = sc.validate_ai_blocks(raw, fixed, tasks, days, ws, we)
+                placed = sc.validate_ai_blocks(raw, fixed, tasks, days, ws, we, buffer)
                 todo = sc.remaining_tasks(tasks, placed)
-                notes.append(f"AI placed {len(placed)} blocks; the smart planner filled in anything it missed.")
+                notes.append(f"AI placed {len(placed)} blocks." + (" The smart planner filled in the rest." if todo else ""))
             else:
                 notes.append("AI planning failed — used the smart planner instead.")
         elif mode.startswith("🤖") and not llm.get_api_key():
@@ -169,8 +177,12 @@ def render():
     st.caption("Colours: 🟦 fixed  🟥 high  🟧 medium  🟩 low  ⬜ break")
     df = pd.DataFrame([dict(Day=b["day"], Start=sc.fmt(b["start"]), End=sc.fmt(b["end"]), Title=b["title"], Type=b["cat"])
                        for b in blocks])
-    a, b, _ = st.columns([1, 1, 3])
-    a.download_button("⬇️ CSV", df.to_csv(index=False), "timetable.csv", "text/csv")
-    b.download_button("📅 Calendar (.ics)", sc.ics_text(blocks), "timetable.ics", "text/calendar")
+    c1, c2, a, b = st.columns([1, 1, 1, 1], vertical_alignment="bottom")
+    first = ui.sticky(c1.date_input, "Calendar starts", "tt_from", date.today())
+    weeks = ui.sticky(c2.number_input, "Repeat for (weeks)", "tt_weeks", 16, min_value=1, max_value=52)
+    a.download_button("⬇️ CSV", "\ufeff" + df.to_csv(index=False), "timetable.csv", "text/csv", on_click="ignore", width="stretch")
+    b.download_button("📅 Calendar (.ics)", sc.ics_text(blocks, int(weeks), first or date.today()), "timetable.ics", "text/calendar",
+                      on_click="ignore", width="stretch", type="primary",
+                      help="Opens in Google Calendar, Outlook and Apple Calendar. Reminders are set 10 minutes before each block.")
     with st.expander("Table view"):
-        st.dataframe(df, use_container_width=True, hide_index=True)
+        st.dataframe(df, width="stretch", hide_index=True)

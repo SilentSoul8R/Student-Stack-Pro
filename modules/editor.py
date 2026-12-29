@@ -1,3 +1,5 @@
+import re
+
 import streamlit as st
 
 from core import llm, textcheck, ui, utils
@@ -22,60 +24,178 @@ ACTIONS = {
     "Change tone": "Rewrite in a {tone} tone, keeping the meaning.",
     "Paraphrase": "Paraphrase completely in fresh wording, keeping the meaning.",
     "Summarize": "Summarize into a short paragraph followed by 3-5 bullet points.",
-    "Continue writing": "Continue the text naturally with 1-2 more paragraphs in the same voice.",
+    "Continue writing": "Continue the text naturally with 1-2 more paragraphs in the same voice. Return only the new paragraphs.",
 }
-MAX_CHARS = 12000
+ADDITIONS = ("Summarize", "Continue writing")  # these add to the document and must never replace it
+PART_TOKENS = 1500
+
+
+# ------------------------------------------------------------------ document changes (all undoable)
+def _set_doc(new):
+    old = st.session_state.get("doc_text", "")
+    if new != old:
+        undo = st.session_state.setdefault("_doc_undo", [])
+        undo.append(old)
+        del undo[:-20]
+        st.session_state["doc_text"] = new
+
+
+def _undo():
+    if st.session_state.get("_doc_undo"):
+        st.session_state["doc_text"] = st.session_state["_doc_undo"].pop()
 
 
 def _insert(snippet):
     cur = st.session_state.get("doc_text", "").rstrip("\n")
-    st.session_state["doc_text"] = (cur + "\n\n" if cur else "") + snippet + "\n"
+    _set_doc((cur + "\n\n" if cur else "") + snippet + "\n")
 
 
 def _load_tpl():
-    st.session_state["doc_text"] = TEMPLATES[st.session_state["tpl_choice"]]
+    _set_doc(TEMPLATES[st.session_state["tpl_choice"]])
     st.session_state.pop("ai_out", None)
 
 
-def _replace():
-    st.session_state["doc_text"] = st.session_state.pop("ai_out")["text"]
-
-
-def _append():
-    st.session_state["doc_text"] = st.session_state.get("doc_text", "").rstrip() + "\n\n" + st.session_state.pop("ai_out")["text"]
+def _use_result(how):
+    out = st.session_state.pop("ai_out")["text"]
+    cur = st.session_state.get("doc_text", "")
+    _set_doc({"replace": out, "append": cur.rstrip() + "\n\n" + out, "top": out + "\n\n" + cur.lstrip()}[how])
 
 
 def _discard():
     st.session_state.pop("ai_out", None)
 
 
-def _ai(action, tone, text):
-    instr = ACTIONS[action].format(tone=tone)
+def _fix_all():
+    text, n = textcheck.apply_fixes(st.session_state.get("doc_text", ""))
+    _set_doc(text)
+    st.toast(f"{n} correction{'s' if n != 1 else ''} applied. Use Undo to go back.", icon="✅")
+
+
+# ------------------------------------------------------------------ AI
+def _edit(instruction, text, say, label, max_tokens=3500):
     out = llm.single("Expert Editor", "Improve writing exactly as instructed",
                      "A veteran editor: precise, respectful of the author's intent, never adds commentary.",
-                     f"{instr}\nPreserve Markdown formatting. Return ONLY the resulting text — no preface, no quotes, no explanation.\n\nTEXT:\n{text}",
-                     "Only the resulting text.", temperature=0.3, max_tokens=3500)
+                     f"{instruction}\nKeep the text's language and Markdown formatting. Return ONLY the resulting text: "
+                     f"no preface, no quotes, no explanation.\n\nTEXT:\n{text}",
+                     "Only the resulting text.", temperature=0.3, max_tokens=max_tokens, say=say, label=label)
     return llm.strip_fences(out)
 
 
+def _ai(action, tone, text, say):
+    instr = ACTIONS[action].format(tone=tone)
+    if action == "Continue writing":
+        return _edit(instr, utils.split_text(text, PART_TOKENS, llm.est_tokens)[-1].strip(), say, "Writing…", 1200)
+    if action == "Summarize":
+        parts = utils.split_text(text, 4500, llm.est_tokens)
+        if len(parts) > 1:
+            text = "\n\n".join(_edit("Summarize the key points of this part of a longer document in up to 150 words.", p, say,
+                                     f"Reading part {i} of {len(parts)}…", 600) for i, p in enumerate(parts, 1))
+        return _edit(instr, text, say, "Summarizing…", 1500)
+    # Rewrites cover the whole document, part by part, so nothing at the end is ever dropped.
+    parts = utils.split_text(text, PART_TOKENS, llm.est_tokens)
+    if len(parts) > 1:
+        instr += " This is one part of a longer document: do not add an introduction, ending or headings of your own."
+    out = []
+    for i, part in enumerate(parts, 1):
+        body = part.strip()
+        if not body:
+            out.append(part)
+            continue
+        lead, tail = re.match(r"\s*", part).group(0), re.search(r"\s*\Z", part).group(0)
+        label = f"Editing part {i} of {len(parts)}…" if len(parts) > 1 else "Editing…"
+        out.append(lead + _edit(instr, body, say, label) + tail)
+    return "".join(out)
+
+
+# ------------------------------------------------------------------ page
+def _proofread(text):
+    if not text.strip():
+        st.caption("Write something to see suggestions.")
+        return
+    issues = textcheck.find_issues(text)
+    fixable = sum("fix" in i for i in issues)
+    if fixable:
+        st.button(f"✅ Fix {fixable} clear mistake{'s' if fixable != 1 else ''}", on_click=_fix_all, type="primary",
+                  help="Applies only corrections with one clear answer. No AI needed.")
+    elif not issues:
+        st.success("No problems found by the offline checks.")
+    st.markdown(f'<div class="paper">{textcheck.highlight_html(text, issues)}</div>', unsafe_allow_html=True)
+    st.caption("Hover over a highlight for the suggestion.  🟥 grammar / repeated · 🟧 capital letter · 🟨 passive · 🟪 filler · "
+               "🩷 cliché · dotted blue line: long sentence")
+    for it in issues[:40]:
+        st.write(f"• {it['msg']}")
+    if len(issues) > 40:
+        st.caption(f"…and {len(issues) - 40} more")
+    st.caption("These checks cover common English mistakes. For a full check use **Fix grammar & spelling** in the AI assistant.")
+
+
+def _assistant(text):
+    stats = textcheck.analyze(text)
+    c1, c2 = st.columns(2)
+    c1.metric("Words", f"{stats['words']:,}")
+    c2.metric("Read time", f"{stats['minutes']} min")
+    c3, c4 = st.columns(2)
+    c3.metric("Sentences", stats["sentences"])
+    c4.metric("Readability", "—" if stats["flesch"] is None else f"{stats['flesch']}/100")
+    st.caption(f"Reading level: {stats['label']} · {stats['chars']:,} characters")
+    st.divider()
+    st.markdown("**✨ AI assistant**")
+    action = ui.sticky(st.selectbox, "Action", "ed_action", list(ACTIONS)[0], options=list(ACTIONS), label_visibility="collapsed")
+    tone = "professional"
+    if action == "Change tone":
+        tone = ui.sticky(st.selectbox, "Tone", "ed_tone", "professional",
+                         options=["professional", "friendly", "formal", "persuasive", "academic", "casual", "confident"])
+    parts = len(utils.split_text(text, PART_TOKENS, llm.est_tokens))
+    if parts > 2 and action not in ADDITIONS:
+        st.caption(f"Long document: it will be edited in {parts} parts, which can take a few minutes on Groq's free plan.")
+    if st.button("Run on document", type="primary", width="stretch", disabled=not text.strip()) and ui.need_key():
+        with ui.working("Editing…") as say:
+            out = llm.safe_run(_ai, action, tone, text, say)
+        if out:
+            st.session_state["ai_out"] = dict(text=out, base=text, action=action)
+
+
+def _result(text):
+    ai = st.session_state.get("ai_out")
+    if not ai:
+        return
+    st.divider()
+    st.markdown(f"**AI result: {ai['action']}**")
+    a, b, c, _ = st.columns([1.3, 1.2, 1, 1.5])
+    if ai["action"] in ADDITIONS:
+        ui.show_md(ai["text"])
+        a.button("➕ Add to the end", on_click=_use_result, args=("append",), type="primary", width="stretch")
+        if ai["action"] == "Summarize":
+            b.button("⬆️ Put at the top", on_click=_use_result, args=("top",), width="stretch")
+    else:
+        changed = ai["base"] != text
+        st.markdown(f'<div class="paper">{textcheck.diff_html(ai["base"], ai["text"])}</div>', unsafe_allow_html=True)
+        st.caption("🟩 added · 🟥 removed")
+        a.button("✅ Replace document", on_click=_use_result, args=("replace",), type="primary", disabled=changed, width="stretch")
+        b.button("➕ Append below", on_click=_use_result, args=("append",), width="stretch")
+        if changed:
+            st.warning("You've edited the document since this result was made. Run the action again to replace it safely.")
+    c.button("✖ Discard", on_click=_discard, width="stretch")
+
+
 def render():
-    ui.page_header("📝", "Writer's Desk", "A distraction-free Markdown editor with Grammarly-style checks and AI rewriting — free.")
+    ui.page_header("📝", "Writer's Desk", "A distraction-free Markdown editor with offline grammar checks and AI rewriting.")
     st.session_state.setdefault("doc_text", st.session_state.get("_saved_doc_text", ""))
     st.session_state.setdefault("doc_title", st.session_state.get("_saved_doc_title", "Untitled document"))
     ui.keep("tpl_choice")
 
-    top = st.columns([3, 2, 1.3, 1.2])
+    top = st.columns([3, 1.7, 1.3, 0.9, 1.2], vertical_alignment="center")
     top[0].text_input("Title", key="doc_title", label_visibility="collapsed", placeholder="Document title")
     top[1].selectbox("Template", list(TEMPLATES), key="tpl_choice", label_visibility="collapsed")
-    top[2].button("Load template", on_click=_load_tpl, use_container_width=True)
-    focus = top[3].toggle("Focus mode")
+    top[2].button("Load template", on_click=_load_tpl, width="stretch")
+    top[3].button("↩️ Undo", on_click=_undo, width="stretch", disabled=not st.session_state.get("_doc_undo"),
+                  help="Undo the last template, snippet, fix or AI change")
+    focus = top[4].toggle("Focus mode")
 
-    bar = st.columns(len(SNIPPETS))
-    for col, (label, snip) in zip(bar, SNIPPETS.items()):
-        col.button(label, key=f"sn_{label}", on_click=_insert, args=(snip,), use_container_width=True)
+    for col, (label, snip) in zip(st.columns(len(SNIPPETS)), SNIPPETS.items()):
+        col.button(label, key=f"sn_{label}", on_click=_insert, args=(snip,), width="stretch")
 
     main, side = (st.container(), None) if focus else st.columns([2.6, 1.2])
-    text = None
     with main:
         t_write, t_prev, t_proof = st.tabs(["✍️ Write", "👁 Preview", "🔍 Proofread"])
         with t_write:
@@ -83,72 +203,22 @@ def render():
                                 placeholder="Start writing… Markdown is supported (# headings, **bold**, - lists).")
         with t_prev:
             if text.strip():
-                st.markdown(f"# {st.session_state['doc_title']}" if st.session_state["doc_title"].strip() else "")
-                st.markdown(text)
+                if st.session_state["doc_title"].strip():
+                    st.markdown(f"# {st.session_state['doc_title']}")
+                ui.show_md(text)
             else:
                 st.caption("Nothing to preview yet.")
         with t_proof:
-            issues = textcheck.find_issues(text)
-            if not text.strip():
-                st.caption("Write something to see suggestions.")
-            else:
-                st.markdown(f'<div class="paper">{textcheck.highlight_html(text, issues)}</div>', unsafe_allow_html=True)
-                st.caption("Hover over a highlight for the suggestion.  🟥 repeated · 🟨 passive · 🟪 filler · 🟦 long sentence · 🩷 cliché · 🟧 capitalisation")
-                for it in issues[:40]:
-                    st.write(f"• {it['msg']}")
-                if len(issues) > 40:
-                    st.caption(f"…and {len(issues) - 40} more")
+            _proofread(text)
 
     st.session_state["_saved_doc_text"] = text
     st.session_state["_saved_doc_title"] = st.session_state["doc_title"]
-
     if side is not None:
         with side:
-            stats = textcheck.analyze(text)
-            c1, c2 = st.columns(2)
-            c1.metric("Words", stats["words"])
-            c2.metric("Read time", f"{stats['minutes']} min")
-            c3, c4 = st.columns(2)
-            c3.metric("Sentences", stats["sentences"])
-            c4.metric("Readability", f"{stats['flesch']}/100")
-            st.caption(f"Reading level: {stats['label']} · {len(textcheck.find_issues(text))} suggestions · {stats['chars']:,} characters")
-            st.divider()
-            st.markdown("**✨ AI assistant**")
-            action = st.selectbox("Action", list(ACTIONS), label_visibility="collapsed")
-            tone = "professional"
-            if action == "Change tone":
-                tone = st.selectbox("Tone", ["professional", "friendly", "formal", "persuasive", "academic", "casual", "confident"])
-            if st.button("Run on document", type="primary", use_container_width=True, disabled=not text.strip()):
-                if ui.need_key():
-                    body = text[:MAX_CHARS]
-                    if len(text) > MAX_CHARS:
-                        st.warning(f"Only the first {MAX_CHARS:,} characters were sent.")
-                    with st.spinner("Editing…"):
-                        out = llm.safe_run(_ai, action, tone, body)
-                    if out:
-                        st.session_state["ai_out"] = dict(text=out, base=body, action=action)
-
-    ai = st.session_state.get("ai_out")
-    if ai:
-        st.divider()
-        st.markdown(f"**AI result — {ai['action']}**")
-        if ai["action"] in ("Summarize", "Continue writing"):
-            st.markdown(ai["text"])
-        else:
-            st.markdown(f'<div class="paper">{textcheck.diff_html(ai["base"], ai["text"])}</div>', unsafe_allow_html=True)
-            st.caption("🟩 added · 🟥 removed")
-        a, b, c, _ = st.columns([1.2, 1.2, 1, 2])
-        a.button("✅ Replace document", on_click=_replace, type="primary")
-        b.button("➕ Append below", on_click=_append)
-        c.button("✖ Discard", on_click=_discard)
+            _assistant(text)
+    _result(text)
 
     st.divider()
-    d1, d4, d2, d3, _ = st.columns([1, 1, 1, 1, 1])
-    name = (st.session_state["doc_title"].strip() or "document").replace(" ", "_")[:40]
-    d1.download_button("⬇️ Word (.docx)", utils.md_to_docx(text, st.session_state["doc_title"].strip()), f"{name}.docx",
-                       "application/vnd.openxmlformats-officedocument.wordprocessingml.document", disabled=not text.strip())
-    pdf = utils.safe_pdf(text, st.session_state["doc_title"].strip()) if text.strip() else b""
-    d4.download_button("⬇️ PDF", pdf, f"{name}.pdf", "application/pdf", disabled=not pdf)
-    d2.download_button("⬇️ Markdown", text, f"{name}.md", "text/markdown", disabled=not text.strip())
-    d3.download_button("⬇️ Plain text", text, f"{name}.txt", disabled=not text.strip())
-    st.caption("Your text lives only in this browser session — nothing is stored on a server. Download to keep it.")
+    title = st.session_state["doc_title"].strip()
+    ui.exports(text, title, ui.safe_name(title), plain=True)
+    st.caption("Your text lives only in this session. Download it, or use the backup in the sidebar, to keep it.")

@@ -6,7 +6,6 @@ from core import llm, ui
 
 TEMPLATES = {
     "Custom": "",
-    "Job application": "Apply for the role of [position] at [company] and attach my CV",
     "Follow-up after interview": "Thank the interviewer and politely ask about next steps",
     "Request to professor": "Ask my professor for an extension / meeting / recommendation letter",
     "Leave request": "Request leave from [date] to [date] and explain coverage",
@@ -17,22 +16,32 @@ TEMPLATES = {
 LANGS = ["English", "Urdu", "Roman Urdu", "Arabic", "French", "Spanish", "German"]
 
 
-def _run(purpose, recipient, sender, tone, length, points, original, lang, n):
-    steps = [
-        dict(role="Executive Communications Writer", goal="Write emails that get a response",
-             backstory="A professional writer with a gift for clear, courteous, effective emails.",
-             task=f"Write {n} distinct email option(s).\nGoal: {purpose}\nRecipient: {recipient}\nSender: {sender or 'the sender'}\n"
-                  f"Tone: {tone}\nLength: {length}\nKey points to include: {points or 'none'}\nLanguage: {lang}\n"
-                  f"Email being replied to (if any): {original or 'none'}\n"
-                  "Each email needs a compelling subject line, greeting, body and sign-off. No placeholders unless info is missing.",
-             expected="Draft emails."),
-        dict(role="Proofreader", goal="Polish the drafts and return strict JSON",
-             backstory="An editor who fixes grammar, tone and clarity without changing the meaning.",
-             task="Proofread the drafts. Return ONLY valid JSON, no markdown fences, in this shape: "
-                  '{"emails":[{"subject":"...","body":"..."}]} using \\n for line breaks inside body.',
-             expected="Valid JSON."),
-    ]
-    return llm.run_crew(steps, max_tokens=2500)
+SHAPE = ('Return ONLY valid JSON, no markdown fences, in this shape: {"emails":[{"subject":"...","body":"..."}]} '
+         "using \\n for line breaks inside body.")
+
+
+def _run(purpose, recipient, sender, tone, length, points, original, lang, n, say):
+    brief = (f"Write {n} distinct email option(s).\nGoal: {purpose}\nRecipient: {recipient}\nSender: {sender or 'the sender'}\n"
+             f"Tone: {tone}\nLength: {length}\nKey points to include: {points or 'none'}\nLanguage: {lang}\n"
+             f"Email being replied to (if any): {original[:6000] or 'none'}\n"
+             "Each email needs a compelling subject line, greeting, body and sign-off. No placeholders unless info is missing.")
+    writer = dict(role="Executive Communications Writer", goal="Write emails that get a response",
+                  backstory="A professional writer with a gift for clear, courteous, effective emails.",
+                  task=brief, expected="Draft emails.", label="Writing your email…")
+    if st.session_state.get("fast_mode", True):
+        steps = [dict(writer, task=f"{brief}\nProofread your own drafts before answering. {SHAPE}", expected="Valid JSON.")]
+    else:
+        steps = [writer, dict(role="Proofreader", goal="Polish the drafts and return strict JSON",
+                              backstory="An editor who fixes grammar, tone and clarity without changing the meaning.",
+                              task=f"Proofread the drafts. {SHAPE}", expected="Valid JSON.", label="Proofreading…")]
+    raw = llm.run_crew(steps, max_tokens=2500, say=say)
+    try:
+        items = llm.json_items(raw, "emails")
+        mails = [dict(subject=str(i.get("subject") or ""), body=str(i.get("body") or "")) for i in items]
+        mails = [m for m in mails if m["body"].strip()][:n]
+    except llm.LLMError:
+        mails = []
+    return mails or [dict(subject="", body=llm.strip_fences(raw))]
 
 
 def render():
@@ -40,7 +49,7 @@ def render():
     c1, c2 = st.columns(2)
     with c1:
         tpl = ui.sticky(st.selectbox, "Quick start", "em_tpl", "Custom", options=list(TEMPLATES))
-        purpose = st.text_area("What should this email achieve?", value=TEMPLATES[tpl], height=100, key=f"em_p_{tpl}")
+        purpose = ui.sticky(st.text_area, "What should this email achieve?", f"em_p_{tpl}", TEMPLATES[tpl], height=100)
         recipient = ui.sticky(st.text_input, "Who is it to?", "em_rec", "", placeholder="e.g. Dr. Khan, my course instructor")
         sender = ui.sticky(st.text_input, "Your name", "em_snd", "")
     with c2:
@@ -54,24 +63,25 @@ def render():
         original = ui.sticky(st.text_area, "Original email", "em_orig", "", height=120, label_visibility="collapsed")
     if st.button("✨ Generate emails", type="primary", disabled=not purpose.strip()):
         if ui.need_key():
-            with st.spinner("Writing and proofreading…"):
-                raw = llm.safe_run(_run, purpose.strip(), recipient.strip() or "the recipient", sender.strip(),
-                                   tone, length, points.strip(), original.strip(), lang, n)
-            if raw:
-                try:
-                    items = llm.extract_json(raw)["emails"]
-                    st.session_state["emails"] = [dict(subject=str(i.get("subject", "")), body=str(i.get("body", "")))
-                                                  for i in items][:3]
-                except Exception:  # noqa: BLE001
-                    st.session_state["emails"] = [dict(subject="", body=raw)]
+            with ui.working("Writing your email…") as say:
+                mails = llm.safe_run(_run, purpose.strip(), recipient.strip() or "the recipient", sender.strip(),
+                                     tone, length, points.strip(), original.strip(), lang, n, say)
+            if mails:
+                st.session_state.update(emails=mails, _emails_gen=st.session_state.get("_emails_gen", 0) + 1)
     mails = st.session_state.get("emails")
-    if mails:
-        tabs = st.tabs([f"Option {i + 1}" for i in range(len(mails))])
-        for i, (tab, m) in enumerate(zip(tabs, mails)):
-            with tab:
-                subj = st.text_input("Subject", m["subject"], key=f"em_s_{i}_{hash(m['subject'])}")
-                body = st.text_area("Body", m["body"], height=300, key=f"em_b_{i}_{hash(m['body'])}")
-                a, b, _ = st.columns([1, 1, 2])
-                url = "mailto:?subject=" + urllib.parse.quote(subj) + "&body=" + urllib.parse.quote(body[:1500])
-                a.link_button("📨 Open in mail app", url)
-                b.download_button("⬇️ Save .txt", f"Subject: {subj}\n\n{body}", f"email_{i + 1}.txt")
+    if not mails:
+        return
+    gen = st.session_state.get("_emails_gen", 0)
+    for i, (tab, m) in enumerate(zip(st.tabs([f"Option {i + 1}" for i in range(len(mails))]), mails)):
+        with tab:  # edits are written back, so they survive switching tools and are part of the backup
+            m["subject"] = ui.field(st.text_input, "Subject", f"em_s_{gen}_{i}", m["subject"])
+            m["body"] = ui.field(st.text_area, "Body", f"em_b_{gen}_{i}", m["body"], height=300)
+            a, b, _ = st.columns([1, 1, 2])
+            body = urllib.parse.quote(m["body"])
+            a.link_button("📨 Open in mail app", f"mailto:?subject={urllib.parse.quote(m['subject'])}&body={body}", width="stretch")
+            b.download_button("⬇️ Save .txt", f"Subject: {m['subject']}\n\n{m['body']}", f"email_{i + 1}.txt", key=f"em_d_{i}",
+                              on_click="ignore", width="stretch")
+            if len(body) > 1800:
+                st.caption("Long email: some mail apps shorten it. Check the end, or copy the text from here.")
+            with st.expander("📋 Copy the text"):
+                st.code(m["body"], language=None, wrap_lines=True)
