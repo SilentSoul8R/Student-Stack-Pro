@@ -1,6 +1,8 @@
-"""Pure helpers: file readers, chunking, TF-IDF retrieval, markdown->docx, web snippets."""
+"""Pure helpers: file readers, chunking, search, markdown -> Word/PDF, flashcard sheets, web snippets."""
 from __future__ import annotations
 
+import functools
+import importlib.util
 import io
 import re
 
@@ -66,20 +68,56 @@ def read_pptx(data: bytes) -> list[dict]:
     return slides
 
 
+def read_docx(data: bytes) -> str:
+    """All text of a Word file, including text inside tables (many resume templates use them)."""
+    from docx import Document
+    from docx.table import Table
+    out: list[str] = []
+
+    def walk(container):
+        for item in container.iter_inner_content():
+            if isinstance(item, Table):
+                seen = set()
+                for cell in (c for row in item.rows for c in row.cells):
+                    if cell._tc not in seen:  # merged cells appear more than once
+                        seen.add(cell._tc)
+                        walk(cell)
+            elif item.text.strip():
+                out.append(item.text.strip())
+
+    walk(Document(io.BytesIO(data)))
+    return "\n".join(out)
+
+
 # ------------------------------------------------------------------ chunking + retrieval
 def chunk_pages(pages: list[tuple[int, str]], size: int = 1100, overlap: int = 150, source: str = "") -> list[dict]:
+    """Overlapping chunks that start and end on whole words."""
     chunks = []
-    step = max(size - overlap, 100)
     for page, text in pages:
-        for start in range(0, len(text), step):
-            piece = text[start:start + size].strip()
-            if len(piece) >= 40:
+        start = 0
+        while start < len(text):
+            end = min(start + size, len(text))
+            if end < len(text):
+                cut = max(text.rfind(" ", start + size // 2, end), text.rfind("\n", start + size // 2, end))
+                end = cut if cut > start else end
+            piece = text[start:end].strip()
+            if len(piece) >= 40 or (piece and len(text) < 40):
                 chunks.append(dict(page=page, text=piece, source=source))
+            if end >= len(text):
+                break
+            nxt = end - overlap
+            space = text.find(" ", nxt, end)
+            start = space + 1 if space != -1 else max(nxt, start + 1)
     return chunks
 
 
 class Retriever:
-    """TF-IDF retriever: no GPU, no vector DB, no extra services."""
+    """Hybrid keyword search: whole words/phrases plus word fragments, so 'photosynthetic' finds 'photosynthesis'.
+
+    No GPU, no vector DB, no extra services. Synonyms are handled by the caller, which rewrites hard questions.
+    """
+
+    WORD, FRAG = 0.75, 0.25
 
     def __init__(self, chunks: list[dict]):
         from sklearn.feature_extraction.text import TfidfVectorizer
@@ -89,34 +127,68 @@ class Retriever:
             self.vec = TfidfVectorizer(stop_words="english", ngram_range=(1, 2), sublinear_tf=True, max_features=60000)
             self.mat = self.vec.fit_transform(texts)
         except ValueError:  # e.g. only stop-words
-            self.vec = TfidfVectorizer(sublinear_tf=True)
+            self.vec = TfidfVectorizer(sublinear_tf=True, token_pattern=r"(?u)\S+")
             self.mat = self.vec.fit_transform(texts)
+        self.fvec = TfidfVectorizer(analyzer="char_wb", ngram_range=(4, 5), sublinear_tf=True, max_features=60000)
+        self.fmat = self.fvec.fit_transform(texts)
 
     def search(self, query: str, k: int = 5) -> list[dict]:
         from sklearn.metrics.pairwise import linear_kernel
-        sims = linear_kernel(self.vec.transform([query]), self.mat).ravel()
-        order = sims.argsort()[::-1][:k]
-        return [dict(self.chunks[i], score=float(sims[i])) for i in order if sims[i] > 0]
+        words = linear_kernel(self.vec.transform([query]), self.mat).ravel()
+        frags = linear_kernel(self.fvec.transform([query]), self.fmat).ravel()
+        sims = self.WORD * words + self.FRAG * frags
+        hits = [i for i in sims.argsort()[::-1][:k] if words[i] > 0 or frags[i] > 0.12]
+        return [dict(self.chunks[i], score=float(sims[i])) for i in hits]
 
 
-def group_by_chars(texts: list[str], max_chars: int) -> list[list[int]]:
-    """Group consecutive items so each group's total length <= max_chars (items never split)."""
-    groups: list[list[int]] = []
-    cur: list[int] = []
-    size = 0
-    for i, t in enumerate(texts):
-        if cur and size + len(t) > max_chars:
-            groups.append(cur)
-            cur, size = [], 0
-        cur.append(i)
-        size += len(t)
-    if cur:
-        groups.append(cur)
-    return groups
+def spread(items: list, n: int) -> list:
+    """Up to n items taken evenly from the whole list (start, middle and end)."""
+    if len(items) <= n:
+        return list(items)
+    return [items[i * len(items) // n] for i in range(n)]
+
+
+def split_text(text: str, max_tokens: int, count) -> list[str]:
+    """Split into pieces of at most max_tokens at paragraph, then line, then word breaks. ''.join(pieces) == text."""
+    def pieces(s, seps):
+        if count(s) <= max_tokens:
+            return [s]
+        if not seps:
+            mid = len(s) // 2
+            return pieces(s[:mid], ()) + pieces(s[mid:], ()) if len(s) > 1 else [s]
+        parts = re.split(f"(?<={seps[0]})(?=\\S)", s)
+        return [p for part in parts for p in pieces(part, seps[1:])]
+
+    out: list[str] = []
+    for p in pieces(text, (r"\n\s", r"\n", r"[.!?\u06d4]\s", r"\s")):
+        if out and count(out[-1] + p) <= max_tokens:
+            out[-1] += p
+        else:
+            out.append(p)
+    return [p for p in out if p]
+
+
+def pack(texts: list[str], max_tokens: int, count) -> list[str]:
+    """Join consecutive texts into prompts of at most max_tokens; a single oversized text is split."""
+    out: list[str] = []
+    for t in (p for text in texts for p in split_text(text, max_tokens, count)):
+        if out and count(out[-1] + t) + 2 <= max_tokens:
+            out[-1] += "\n\n" + t
+        else:
+            out.append(t)
+    return out
 
 
 # ------------------------------------------------------------------ markdown -> docx
-_INLINE = re.compile(r"(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)")
+_INLINE = re.compile(r"(\*\*[^*]+\*\*|(?<!\w)\*[^*\s][^*]*\*(?!\w)|`[^`]+`)")
+
+
+def table_cells(row: str) -> list[str]:
+    return [c.strip() for c in row.strip().strip("|").split("|")]
+
+
+def is_table_rule(cells: list[str]) -> bool:
+    return bool(cells) and all(re.fullmatch(r":?-{2,}:?", c) for c in cells if c) and any(cells)
 
 
 def _runs(par, text: str) -> None:
@@ -133,42 +205,91 @@ def _runs(par, text: str) -> None:
             par.add_run(part)
 
 
+def docx_rtl(doc) -> None:
+    """Mark Urdu/Arabic paragraphs as right-to-left so Word shows them correctly."""
+    from docx.oxml import OxmlElement
+
+    from core.pdftext import is_rtl
+    pars = list(doc.paragraphs) + [p for t in doc.tables for row in t.rows for c in row.cells for p in c.paragraphs]
+    for p in pars:
+        if is_rtl(p.text):
+            p._p.get_or_add_pPr().insert_element_before(
+                OxmlElement("w:bidi"), "w:adjustRightInd", "w:snapToGrid", "w:spacing", "w:ind", "w:contextualSpacing",
+                "w:mirrorIndents", "w:suppressOverlap", "w:jc", "w:textDirection", "w:textAlignment",
+                "w:textboxTightWrap", "w:outlineLvl", "w:divId", "w:cnfStyle", "w:rPr", "w:sectPr", "w:pPrChange")
+            for run in p.runs:
+                run.font.rtl = True
+
+
 def md_to_docx(md: str, title: str = "") -> bytes:
     from docx import Document
+    from docx.shared import Pt
     doc = Document()
     if title:
         doc.add_heading(title, 0)
-    for line in md.splitlines():
-        s = line.rstrip()
-        if not s.strip():
+    lines, i, in_code = md.splitlines(), 0, False
+    while i < len(lines):
+        s = lines[i].rstrip()
+        i += 1
+        if s.strip().startswith("```"):
+            in_code = not in_code
             continue
-        if s.strip() in ("---", "***"):
+        if in_code:
+            p = doc.add_paragraph()
+            p.paragraph_format.space_after = Pt(0)
+            run = p.add_run(s)
+            run.font.name, run.font.size = "Consolas", Pt(9.5)
             continue
-        m = re.match(r"^(#{1,4})\s+(.*)", s)
+        if not s.strip() or s.strip() in ("---", "***", "___"):
+            continue
+        if s.lstrip().startswith("|"):
+            rows = [table_cells(s)]
+            while i < len(lines) and lines[i].lstrip().startswith("|"):
+                rows.append(table_cells(lines[i]))
+                i += 1
+            rows = [r for r in rows if not is_table_rule(r)]
+            if rows:
+                tbl = doc.add_table(rows=len(rows), cols=max(len(r) for r in rows), style="Table Grid")
+                for ri, r in enumerate(rows):
+                    for ci, cell in enumerate(r):
+                        par = tbl.cell(ri, ci).paragraphs[0]
+                        _runs(par, cell)
+                        if ri == 0:
+                            for run in par.runs:
+                                run.bold = True
+                doc.add_paragraph()
+            continue
+        m = re.match(r"^(#{1,6})\s+(.*)", s)
         if m:
-            doc.add_heading(m.group(2).strip(), min(len(m.group(1)), 3))
-        elif re.match(r"^\s*[-*•]\s+", s):
-            _runs(doc.add_paragraph(style="List Bullet"), re.sub(r"^\s*[-*•]\s+", "", s))
-        elif re.match(r"^\s*\d+[.)]\s+", s):
-            _runs(doc.add_paragraph(style="List Number"), re.sub(r"^\s*\d+[.)]\s+", "", s))
-        elif s.lstrip().startswith(">"):
+            doc.add_heading(re.sub(r"\*\*|`", "", m.group(2)).strip(), min(len(m.group(1)), 4))
+            continue
+        mb = re.match(r"^(\s*)[-*•]\s+(?:\[( |x|X)\]\s+)?(.*)", s)
+        if mb:
+            level = min(len(mb.group(1)) // 2, 2)
+            box = "" if mb.group(2) is None else "☐ " if mb.group(2) == " " else "☑ "
+            _runs(doc.add_paragraph(style=("List Bullet", "List Bullet 2", "List Bullet 3")[level]), box + mb.group(3))
+            continue
+        mn = re.match(r"^(\s*)(\d+)[.)]\s+(.*)", s)
+        if mn:  # keep the author's own numbers: Word's list style would carry on counting across separate lists
+            p = doc.add_paragraph()
+            p.paragraph_format.left_indent = Pt(22 + 16 * min(len(mn.group(1)) // 2, 3))
+            p.paragraph_format.first_line_indent = Pt(-18)
+            _runs(p, f"{mn.group(2)}. {mn.group(3)}")
+            continue
+        if s.lstrip().startswith(">"):
             _runs(doc.add_paragraph(style="Intense Quote"), s.lstrip()[1:].strip())
         else:
             _runs(doc.add_paragraph(), s.strip())
+    docx_rtl(doc)
     buf = io.BytesIO()
     doc.save(buf)
     return buf.getvalue()
 
 
 # ------------------------------------------------------------------ optional web search
+@functools.lru_cache(maxsize=1)
 def web_available() -> bool:
-    for mod in ("ddgs", "duckduckgo_search"):
-        try:
-            __import__(mod)
-            return True
-        except Exception:  # noqa: BLE001
-            continue
-    return False
+    return any(importlib.util.find_spec(m) for m in ("ddgs", "duckduckgo_search"))
 
 
 def web_snippets(query: str, n: int = 6) -> list[tuple[str, str, str]]:
@@ -185,27 +306,14 @@ def web_snippets(query: str, n: int = 6) -> list[tuple[str, str, str]]:
 
 
 # ------------------------------------------------------------------ markdown -> PDF
-def _pdf_safe(s: str) -> str:
-    """Built-in PDF fonts only cover Latin-1/cp1252; replace anything else so it never crashes."""
-    s = s.replace("\u2011", "-").replace("\u00a0", " ").replace("\t", "    ")
-    return s.encode("cp1252", "replace").decode("cp1252")
-
-
-def _inline_pdf(text: str) -> str:
-    from xml.sax.saxutils import escape
-    t = escape(_pdf_safe(text))
-    t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
-    t = re.sub(r"(?<![\*\w])\*(?!\s)(.+?)(?<!\s)\*(?![\*\w])", r"<i>\1</i>", t)
-    t = re.sub(r"`(.+?)`", r'<font name="Courier">\1</font>', t)
-    return t
-
-
 def md_to_pdf(md: str, title: str = "") -> bytes:
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import ParagraphStyle
     from reportlab.lib.units import mm
-    from reportlab.platypus import (HRFlowable, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle)
+    from reportlab.platypus import HRFlowable, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    from core.pdftext import para, safe_markup
 
     ink = colors.HexColor("#1f2937")
     acc = colors.HexColor("#4f46e5")
@@ -221,17 +329,9 @@ def md_to_pdf(md: str, title: str = "") -> bytes:
     code = ParagraphStyle("c", parent=body, fontName="Courier", fontSize=8.5, leading=11, backColor=colors.HexColor("#f3f4f6"),
                           leftIndent=6)
 
-    def para(text, style, **kw):
-        try:
-            return Paragraph(_inline_pdf(text), style, **kw)
-        except Exception:  # malformed inline markup -> plain text
-            from xml.sax.saxutils import escape
-            return Paragraph(escape(_pdf_safe(text)), style, **kw)
-
     story: list = []
     if title:
-        story.append(Paragraph(_inline_pdf(title).replace("<b>", "").replace("</b>", ""),
-                               ParagraphStyle("t", parent=hs[1], fontSize=24, leading=28, spaceAfter=10)))
+        story.append(para(title, ParagraphStyle("t", parent=hs[1], fontSize=24, leading=28, spaceAfter=10), markdown=False))
         story.append(HRFlowable(width="100%", thickness=1.2, color=acc, spaceAfter=8))
     lines, i, in_code = md.splitlines(), 0, False
     while i < len(lines):
@@ -241,7 +341,8 @@ def md_to_pdf(md: str, title: str = "") -> bytes:
             in_code = not in_code
             continue
         if in_code:
-            story.append(Paragraph(_inline_pdf(s).replace("<b>", "").replace("</b>", "") or "&nbsp;", code))
+            indent = len(s) - len(s.lstrip())
+            story.append(Paragraph("&nbsp;" * indent + safe_markup(s.lstrip()) or "&nbsp;", code))
             continue
         if not s.strip():
             story.append(Spacer(1, 4))
@@ -260,10 +361,12 @@ def md_to_pdf(md: str, title: str = "") -> bytes:
                 i += 1
             data = []
             for r in rows:
-                cells = [c.strip() for c in r.strip().strip("|").split("|")]
-                if all(re.fullmatch(r":?-{2,}:?", c) for c in cells if c):
+                cells = table_cells(r)
+                if is_table_rule(cells):
                     continue
-                data.append([para(c, ParagraphStyle("tc", parent=body, fontSize=9, leading=12)) for c in cells])
+                font = "Helvetica-Bold" if not data else "Helvetica"
+                data.append([para(c, ParagraphStyle("tc", parent=body, fontName=font, fontSize=9, leading=12, spaceAfter=0))
+                             for c in cells])
             if data:
                 width = max(len(r) for r in data)
                 data = [r + [""] * (width - len(r)) for r in data]
@@ -276,16 +379,16 @@ def md_to_pdf(md: str, title: str = "") -> bytes:
         mb = re.match(r"^(\s*)[-*•]\s+(?:\[( |x|X)\]\s+)?(.*)", s)
         if mb:
             lvl = len(mb.group(1)) // 2
-            mark = "☐" if mb.group(2) == " " else "☑" if mb.group(2) else "•"
-            mark = mark if mb.group(2) is None else {"☐": "[ ]", "☑": "[x]"}[mark]
-            story.append(para(mb.group(3), ParagraphStyle("li", parent=body, leftIndent=14 + 12 * lvl, bulletIndent=2 + 12 * lvl,
-                                                          spaceAfter=2), bulletText=mark))
+            mark = "•" if mb.group(2) is None else "[ ]" if mb.group(2) == " " else "[x]"
+            story.append(para(mb.group(3), ParagraphStyle("li", parent=body, leftIndent=(14 if mb.group(2) is None else 20) + 12 * lvl,
+                                                          bulletIndent=2 + 12 * lvl,
+                                                          spaceAfter=2), bullet=mark))
             continue
         mn = re.match(r"^(\s*)(\d+)[.)]\s+(.*)", s)
         if mn:
             lvl = len(mn.group(1)) // 2
-            story.append(para(mn.group(3), ParagraphStyle("ol", parent=body, leftIndent=16 + 12 * lvl, bulletIndent=0 + 12 * lvl,
-                                                          spaceAfter=2), bulletText=f"{mn.group(2)}."))
+            story.append(para(mn.group(3), ParagraphStyle("ol", parent=body, leftIndent=20 + 12 * lvl, bulletIndent=12 * lvl,
+                                                          spaceAfter=2), bullet=f"{mn.group(2)}."))
             continue
         if s.lstrip().startswith(">"):
             story.append(para(s.lstrip()[1:].strip(), quote))
@@ -302,7 +405,7 @@ def md_to_pdf(md: str, title: str = "") -> bytes:
 
     buf = io.BytesIO()
     doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=18 * mm, rightMargin=18 * mm, topMargin=16 * mm,
-                            bottomMargin=18 * mm, title=_pdf_safe(title) or "Document")
+                            bottomMargin=18 * mm, title=title or "Document")
     doc.build(story or [Spacer(1, 1)], onFirstPage=footer, onLaterPages=footer)
     return buf.getvalue()
 
@@ -324,35 +427,42 @@ def flashcards_pdf(cards: list[dict], title: str = "Flashcards") -> bytes:
     from reportlab.lib.utils import simpleSplit
     from reportlab.pdfgen import canvas as cv
 
+    from core.pdftext import fonts, is_rtl, plain, wrap_rtl
+
     W, H = A4
     M, HEAD = 12 * mm, 10 * mm
     cw, ch = (W - 2 * M) / 2, (H - 2 * M - HEAD) / 4
     buf = io.BytesIO()
     c = cv.Canvas(buf, pagesize=A4)
-    c.setTitle(_pdf_safe(title))
+    c.setTitle(title)
 
     def draw_text(text, x, y, w, h, font="Helvetica"):
-        text = _pdf_safe(text)
-        for size in (16, 14, 12, 11, 10, 9, 8):
-            lines = simpleSplit(text, font, size, w - 14 * mm)
-            if len(lines) * size * 1.25 <= h - 16 * mm:
+        gap, rtl = 1.25, is_rtl(text) and "Vazirmatn-Regular" in fonts()
+        if rtl:
+            font, gap = "Vazirmatn-Bold" if "Bold" in font else "Vazirmatn-Regular", 1.6
+        else:
+            text, other = plain(text)
+            font = other or font
+        room = h - 16 * mm
+        for size in (16, 14, 12, 11, 10, 9, 8, 7):
+            lines = wrap_rtl(text, font, size, w - 14 * mm) if rtl else simpleSplit(text, font, size, w - 14 * mm)
+            if len(lines) * size * gap <= room:
                 break
         else:
-            max_lines = int((h - 16 * mm) // (8 * 1.25))
-            lines = lines[:max_lines]
-            if lines:
-                lines[-1] = lines[-1][:-3].rstrip() + "..."
-        block = len(lines) * size * 1.25
+            lines = lines[:max(int(room // (size * gap)), 1)]
+            lines[-1] = "..." + lines[-1][3:] if rtl else lines[-1][:-3].rstrip() + "..."
+        block = len(lines) * size * gap
         ty = y + h / 2 + block / 2 - size
         c.setFont(font, size)
         for ln in lines:
             c.drawCentredString(x + w / 2, ty, ln)
-            ty -= size * 1.25
+            ty -= size * gap
 
     def page(batch, start, back):
         c.setFont("Helvetica", 8)
         c.setFillColor(colors.HexColor("#6b7280"))
-        c.drawString(M, H - M - 2, f"{_pdf_safe(title)} - {'ANSWERS (flip on long edge)' if back else 'QUESTIONS (print this side first)'}")
+        side = "ANSWERS (flip on long edge)" if back else "QUESTIONS (print this side first)"
+        c.drawString(M, H - M - 2, f"Flashcards - {side}")
         for k, card in enumerate(batch):
             row, col = divmod(k, 2)
             if back:

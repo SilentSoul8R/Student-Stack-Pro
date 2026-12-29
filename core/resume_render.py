@@ -6,6 +6,10 @@ import io
 from xml.sax.saxutils import escape as xesc
 
 
+def _dates(e: dict) -> str:
+    return " – ".join(x for x in (str(e.get("start") or "").strip(), str(e.get("end") or "").strip()) if x)
+
+
 def lines(v) -> list[str]:
     if isinstance(v, list):
         v = "\n".join(str(x) for x in v)
@@ -21,7 +25,7 @@ def prepare(r: dict) -> dict:
     g = lambda k: str(r.get(k, "") or "").strip()  # noqa: E731
     exp = [dict(role=str(e.get("role", "")).strip(), company=str(e.get("company", "")).strip(),
                 location=str(e.get("location", "")).strip(),
-                dates=" – ".join(x for x in (str(e.get("start", "")).strip(), str(e.get("end", "")).strip()) if x),
+                dates=_dates(e),
                 bullets=lines(e.get("bullets"))) for e in r.get("experience", [])
            if str(e.get("role", "")).strip() or str(e.get("company", "")).strip()]
     edu = [dict(degree=str(e.get("degree", "")).strip(), school=str(e.get("school", "")).strip(),
@@ -55,7 +59,7 @@ h2{{font-size:12.5px;letter-spacing:1.6px;text-transform:uppercase;color:{accent
 padding-bottom:3px;margin:{pad} 0 8px}}
 .row{{display:flex;justify-content:space-between;gap:12px;margin-top:8px}}.row b{{font-size:1.02em}}
 .dt{{color:#666;font-size:.9em;white-space:nowrap}}.sub{{color:#555;font-style:italic}}
-ul{{margin:3px 0 0 18px;padding:0}}li{{margin:1px 0}}.chip{{display:inline-block;background:{accent}18;color:{accent};
+ul{{margin:3px 0 0 18px;padding:0}}li{{margin:1px 0}}h1,li,.body>div,.t{{unicode-bidi:plaintext;text-align:start}}.head h1,.head .t{{text-align:center}}.chip{{display:inline-block;background:{accent}18;color:{accent};
 border-radius:12px;padding:2px 10px;margin:2px 3px 2px 0;font-size:.92em}}
 """
     contact = " &nbsp;|&nbsp; ".join(e(c) for c in d["contact"])
@@ -100,20 +104,23 @@ border-radius:12px;padding:2px 10px;margin:2px 3px 2px 0;font-size:.92em}}
                 body.append("".join(f'<span class="chip">{e(i.strip())}</span>' for i in s.split(",") if i.strip()))
     if d["certs"]:
         body.append("<h2>Certifications</h2><ul>" + "".join(f"<li>{e(c)}</li>" for c in d["certs"]) + "</ul>")
-    return f"<!doctype html><html><head><meta charset='utf-8'><style>{css}</style></head><body><div class='page'>" \
+    return f"<!doctype html><html dir='auto'><head><meta charset='utf-8'><style>{css}</style></head><body><div class='page'>" \
            f"{head}<div class='body'>{''.join(body)}</div></div></body></html>"
 
 
 # ------------------------------------------------------------------ PDF
-def to_pdf(r: dict, template: str = "modern", accent: str = "#4f46e5") -> bytes:
+def to_pdf(r: dict, template: str = "modern", accent: str = "#4f46e5", compact: bool = False) -> bytes:
     from reportlab.lib import colors
     from reportlab.lib.enums import TA_CENTER, TA_RIGHT
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import ParagraphStyle
     from reportlab.lib.units import mm
     from reportlab.lib.utils import simpleSplit
+    from reportlab.pdfbase.pdfmetrics import stringWidth
     from reportlab.platypus import (BaseDocTemplate, Frame, HRFlowable, KeepTogether, NextPageTemplate,
                                     PageTemplate, Paragraph, Spacer, Table, TableStyle)
+
+    from core.pdftext import fonts, is_rtl, para, plain, safe_markup, visual, wrap_rtl
 
     d = prepare(r)
     modern = template == "modern"
@@ -124,7 +131,23 @@ def to_pdf(r: dict, template: str = "modern", accent: str = "#4f46e5") -> bytes:
     M = 16 * mm
     AW = W - 2 * M
     contact_txt = "   |   ".join(d["contact"])
-    clines = simpleSplit(contact_txt, F, 9, AW) if contact_txt else []
+    k = 0.92 if compact else 1.0  # compact: slightly smaller text and tighter gaps
+
+    def draw_line(c, text, font, size, y):
+        """One header line in any script, shrunk if needed so it never runs off the page."""
+        if is_rtl(text) and "Vazirmatn-Regular" in fonts():
+            font = "Vazirmatn-Bold" if font == FB else "Vazirmatn-Regular"
+            text = " ".join(wrap_rtl(text, font, size, 10 ** 6)) or visual(text)
+        else:
+            text, other = plain(text)
+            font = other or font
+        size = min(size, size * AW / max(stringWidth(text, font, size), 1))
+        c.setFont(font, size)
+        c.drawString(M, y, text)
+
+    contact_plain, contact_font = plain(contact_txt)
+    contact_font = contact_font or F
+    clines = simpleSplit(contact_plain, contact_font, 9, AW) if contact_plain else []
     band_h = 22 + 28 + (18 if d["title"] else 0) + 12 * len(clines) + 18
 
     def draw_band(c, doc):
@@ -133,56 +156,53 @@ def to_pdf(r: dict, template: str = "modern", accent: str = "#4f46e5") -> bytes:
         c.rect(0, H - band_h, W, band_h, fill=1, stroke=0)
         c.setFillColor(colors.white)
         y = H - 22 - 22
-        c.setFont(FB, 24)
-        c.drawString(M, y, d["name"] or "Your Name")
+        draw_line(c, d["name"] or "Your Name", FB, 24, y)
         if d["title"]:
             y -= 20
-            c.setFont(F, 12)
-            c.drawString(M, y, d["title"])
-        c.setFont(F, 9)
-        c.setFillColor(colors.HexColor("#e0e7ff"))
+            draw_line(c, d["title"], F, 12, y)
+        c.setFont(contact_font, 9)
         for ln in clines:
             y -= 13
             c.drawString(M, y, ln)
         c.restoreState()
 
-    body = ParagraphStyle("body", fontName=F, fontSize=9.5, leading=13, textColor=colors.HexColor("#222222"))
+    body = ParagraphStyle("body", fontName=F, fontSize=9.5 * k, leading=13 * k, textColor=colors.HexColor("#222222"))
     small = ParagraphStyle("small", parent=body, fontSize=9, textColor=colors.HexColor("#666666"), alignment=TA_RIGHT)
-    h = ParagraphStyle("h", parent=body, fontName=FB, fontSize=10.5, textColor=acc, spaceBefore=10, spaceAfter=1)
+    h = ParagraphStyle("h", parent=body, fontName=FB, fontSize=10.5 * k, textColor=acc, spaceBefore=10 * k * k, spaceAfter=1)
     bl = ParagraphStyle("bl", parent=body, leftIndent=12, bulletIndent=2, spaceBefore=1)
 
     def section(title):
         return [Paragraph(xesc(title.upper()), h),
                 HRFlowable(width="100%", thickness=0.8, color=acc, spaceBefore=1, spaceAfter=4)]
 
-    def head_row(left, right):
-        t = Table([[Paragraph(left, body), Paragraph(xesc(right), small)]], colWidths=[AW * 0.74, AW * 0.26])
+    def head_row(left, right, share=0.26):
+        t = Table([[Paragraph(left, body), Paragraph(safe_markup(right), small)]], colWidths=[AW * (1 - share), AW * share])
         t.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
                                ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 5),
                                ("BOTTOMPADDING", (0, 0), (-1, -1), 1)]))
         return t
 
     def bullets(items):
-        return [Paragraph(xesc(b), bl, bulletText="•") for b in items]
+        return [para(b, bl, bullet="•", markdown=False) for b in items]
 
     story: list = []
     if modern:
         story.append(NextPageTemplate("later"))
     else:
         cs = ParagraphStyle("c", parent=body, alignment=TA_CENTER)
-        story += [Paragraph(f"<font name='{FB}' size='24'>{xesc(d['name'] or 'Your Name')}</font>", cs)]
+        story += [Paragraph(f"<font name='{FB}' size='24'>{safe_markup(d['name'] or 'Your Name')}</font>", ParagraphStyle('n', parent=cs, leading=28))]
         if d["title"]:
-            story.append(Paragraph(f"<font color='{accent}' size='12'>{xesc(d['title'])}</font>", cs))
+            story.append(Paragraph(f"<font color='{accent}' size='12'>{safe_markup(d['title'])}</font>", cs))
         if contact_txt:
-            story.append(Paragraph(f"<font size='9' color='#555555'>{xesc(contact_txt)}</font>", cs))
+            story.append(Paragraph(f"<font size='9' color='#555555'>{safe_markup(contact_txt)}</font>", cs))
         story.append(Spacer(1, 4))
     if d["summary"]:
-        story += section("Profile") + [Paragraph(xesc(d["summary"]), body)]
+        story += section("Profile") + [para(d["summary"], body, markdown=False)]
     if d["experience"]:
         story += section("Experience")
         for x in d["experience"]:
             sub = " · ".join(v for v in (x["company"], x["location"]) if v)
-            left = f"<font name='{FB}'>{xesc(x['role'])}</font>" + (f" — {xesc(sub)}" if sub else "")
+            left = f"<b>{safe_markup(x['role'])}</b>" + (f" — {safe_markup(sub)}" if sub else "")
             bl_items = bullets(x["bullets"])
             story.append(KeepTogether([head_row(left, x["dates"])] + bl_items[:1]))
             story += bl_items[1:]
@@ -190,13 +210,13 @@ def to_pdf(r: dict, template: str = "modern", accent: str = "#4f46e5") -> bytes:
         story += section("Projects")
         for p in d["projects"]:
             bl_items = bullets(p["bullets"])
-            story.append(KeepTogether([head_row(f"<font name='{FB}'>{xesc(p['name'])}</font>", p["link"])] + bl_items[:1]))
+            story.append(KeepTogether([head_row(f"<b>{safe_markup(p['name'])}</b>", p["link"], 0.5)] + bl_items[:1]))
             story += bl_items[1:]
     if d["education"]:
         story += section("Education")
         for x in d["education"]:
             sub = " · ".join(v for v in (x["school"], x["location"]) if v)
-            left = f"<font name='{FB}'>{xesc(x['degree'])}</font>" + (f" — {xesc(sub)}" if sub else "")
+            left = f"<b>{safe_markup(x['degree'])}</b>" + (f" — {safe_markup(sub)}" if sub else "")
             bl_items = bullets(x["details"])
             story.append(KeepTogether([head_row(left, x["year"])] + bl_items[:1]))
             story += bl_items[1:]
@@ -205,9 +225,9 @@ def to_pdf(r: dict, template: str = "modern", accent: str = "#4f46e5") -> bytes:
         for s in d["skills"]:
             if ":" in s:
                 cat, items = s.split(":", 1)
-                story.append(Paragraph(f"<font name='{FB}'>{xesc(cat)}:</font> {xesc(items.strip())}", body))
+                story.append(Paragraph(f"<b>{safe_markup(cat)}:</b> {safe_markup(items.strip())}", body))
             else:
-                story.append(Paragraph(xesc(s), body))
+                story.append(para(s, body, markdown=False))
     if d["certs"]:
         story += section("Certifications") + bullets(d["certs"])
 
@@ -229,16 +249,23 @@ def to_pdf(r: dict, template: str = "modern", accent: str = "#4f46e5") -> bytes:
 # ------------------------------------------------------------------ DOCX
 def to_docx(r: dict, accent: str = "#4f46e5") -> bytes:
     from docx import Document
-    from docx.shared import Pt, RGBColor
+    from docx.shared import Mm, Pt, RGBColor
+
+    from core.utils import docx_rtl
 
     d = prepare(r)
     rgb = RGBColor.from_string(accent.lstrip("#").upper())
     doc = Document()
     doc.styles["Normal"].font.name = "Calibri"
     doc.styles["Normal"].font.size = Pt(10.5)
+    doc.styles["Normal"].paragraph_format.space_after = Pt(3)
+    for sec in doc.sections:
+        sec.page_width, sec.page_height = Mm(210), Mm(297)
+        sec.left_margin = sec.right_margin = sec.top_margin = sec.bottom_margin = Mm(18)
 
     def heading(text):
         p = doc.add_paragraph()
+        p.paragraph_format.space_before, p.paragraph_format.keep_with_next = Pt(10), True
         run = p.add_run(text.upper())
         run.bold, run.font.size, run.font.color.rgb = True, Pt(11), rgb
         return p
@@ -291,6 +318,7 @@ def to_docx(r: dict, accent: str = "#4f46e5") -> bytes:
         heading("Certifications")
         for c in d["certs"]:
             doc.add_paragraph(c, style="List Bullet")
+    docx_rtl(doc)
     buf = io.BytesIO()
     doc.save(buf)
     return buf.getvalue()

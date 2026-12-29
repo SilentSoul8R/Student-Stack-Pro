@@ -1,6 +1,10 @@
+"""Shared look and helpers for every tool."""
 from __future__ import annotations
 
+import hashlib
 import html
+import re
+from contextlib import contextmanager
 
 import streamlit as st
 
@@ -28,9 +32,28 @@ div.stButton>button[kind="primary"]{background:linear-gradient(120deg,#4f46e5,#7
  display:flex;align-items:center;justify-content:center;color:#fff;
  background:linear-gradient(135deg,#4f46e5,#7c3aed);box-shadow:0 8px 24px rgba(79,70,229,.3)}
 .flash.back{background:linear-gradient(135deg,#059669,#0d9488)}
-mark.i-repeat{background:#fecaca}mark.i-passive{background:#fde68a}mark.i-weak{background:#e9d5ff}
-mark.i-long{background:#bfdbfe}mark.i-cliche{background:#fbcfe8}mark.i-case{background:#fed7aa}
-ins{background:#bbf7d0;text-decoration:none}del{background:#fecaca}
+mark{color:#1f2937;border-radius:3px;padding:0 1px}
+mark.i-grammar{background:#fca5a5}mark.i-repeat{background:#fecaca}mark.i-passive{background:#fde68a}
+mark.i-weak{background:#e9d5ff}mark.i-cliche{background:#fbcfe8}mark.i-case{background:#fed7aa}
+span.i-long{border-bottom:2px dotted #60a5fa}
+ins{background:#bbf7d0;color:#14532d;text-decoration:none}del{background:#fecaca;color:#7f1d1d}
+/* Urdu/Arabic: every paragraph and text box picks its own direction */
+.paper,.lcard,.flash,.stMarkdown p,.stMarkdown li,.stMarkdown h1,.stMarkdown h2,.stMarkdown h3,textarea{unicode-bidi:plaintext;text-align:start}
+.flash{text-align:center}
+/* sidebar navigation as a menu instead of radio dots */
+section[data-testid="stSidebar"] .st-key-nav [role="radiogroup"]{gap:2px;width:100%}
+section[data-testid="stSidebar"] .st-key-nav [role="radiogroup"] label{width:100%;margin:0;padding:.42rem .7rem;border-radius:10px;
+ transition:background .15s ease}
+section[data-testid="stSidebar"] .st-key-nav [role="radiogroup"] label:hover{background:rgba(99,102,241,.10)}
+section[data-testid="stSidebar"] .st-key-nav [role="radiogroup"] label:has(input:checked){background:rgba(99,102,241,.18);font-weight:600}
+section[data-testid="stSidebar"] .st-key-nav [role="radiogroup"] label:has(input:focus-visible){outline:2px solid #6366f1}
+section[data-testid="stSidebar"] .st-key-nav [role="radiogroup"]>div{width:100%}
+section[data-testid="stSidebar"] .st-key-nav [role="radiogroup"] label>div:not(:has([data-testid="stMarkdownContainer"])),
+section[data-testid="stSidebar"] .st-key-nav [role="radiogroup"] label>div>div:not([data-testid="stMarkdownContainer"]):not(:has([data-testid="stMarkdownContainer"])){display:none}
+[class*="st-key-card_"] h3{font-size:1.12rem;padding:0}
+div.stButton>button,div.stDownloadButton>button{transition:transform .12s ease,box-shadow .12s ease}
+div.stButton>button:hover:enabled{transform:translateY(-1px);box-shadow:0 4px 12px rgba(79,70,229,.18)}
+@media (prefers-reduced-motion:reduce){*{transition:none !important}}
 </style>
 """
 
@@ -71,3 +94,64 @@ def sticky(fn, label: str, key: str, default=None, **kw):
     else:
         st.session_state[key] = default
     return fn(label, key=key, **kw)
+
+
+def field(fn, label: str, key: str, default="", **kw):
+    """Widget with a starting value taken once from `default` (no default-vs-state warnings)."""
+    if key not in st.session_state:
+        st.session_state[key] = default
+    return fn(label, key=key, **kw)
+
+
+@contextmanager
+def working(label: str):
+    """Progress line for long AI jobs. Yields say(message) and disappears when the job ends."""
+    slot = st.empty()
+    box = slot.status(label, expanded=False)
+    try:
+        yield lambda msg: box.update(label=msg)
+    finally:
+        slot.empty()
+
+
+def show_md(text: str) -> None:
+    """Show AI Markdown. Dollar signs are escaped so prices are not turned into maths."""
+    parts = re.split(r"(```.*?```|`[^`\n]+`)", text, flags=re.S)
+    st.markdown("".join(p if i % 2 else re.sub(r"(?<!\\)\$", r"\\$", p) for i, p in enumerate(parts)))
+
+
+def cached(name: str, build, *args):
+    """Build an export once and reuse it until its input changes. Kept per session, never shared between users."""
+    digest = hashlib.sha256(repr(args).encode()).hexdigest()
+    store = st.session_state.setdefault("_exports", {})
+    if store.get(name, ("",))[0] != digest:
+        store[name] = (digest, build(*args))
+    return store[name][1]
+
+
+DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+
+def exports(text: str, title: str, filename: str, plain: bool = False) -> None:
+    """PDF / Word / Markdown download row used by every writing tool."""
+    from core import utils
+    on = bool(text.strip())
+    pdf = cached(f"pdf_{filename}", utils.safe_pdf, text, title) if on else b""
+    docx = cached(f"docx_{filename}", utils.md_to_docx, text, title) if on else b""
+    cols = st.columns([1, 1, 1, 1, 1] if plain else [1, 1, 1, 2])
+    cols[0].download_button("⬇️ PDF", pdf, f"{filename}.pdf", "application/pdf", disabled=not pdf, type="primary",
+                            key=f"x_pdf_{filename}", on_click="ignore", width="stretch")
+    cols[1].download_button("⬇️ Word", docx, f"{filename}.docx", DOCX, disabled=not docx, key=f"x_docx_{filename}",
+                            on_click="ignore", width="stretch")
+    cols[2].download_button("⬇️ Markdown", text, f"{filename}.md", "text/markdown", disabled=not on,
+                            key=f"x_md_{filename}", on_click="ignore", width="stretch")
+    if plain:
+        cols[3].download_button("⬇️ Plain text", text, f"{filename}.txt", disabled=not on, key=f"x_txt_{filename}",
+                                on_click="ignore", width="stretch")
+    if on and not pdf:
+        st.caption("The PDF couldn't be built for this text. Word and Markdown still work.")
+
+
+def safe_name(text: str, fallback: str = "document") -> str:
+    """File name that is valid on Windows, macOS and Linux (keeps Urdu and other letters)."""
+    return re.sub(r"[^\w-]+", "_", text.strip())[:40].strip("_") or fallback

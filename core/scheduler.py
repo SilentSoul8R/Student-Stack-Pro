@@ -91,6 +91,15 @@ def greedy_schedule(existing, tasks, days, ws, we, buffer=10, prefer="morning"):
             remaining -= part
         queues.append([t, sess])
     unplaced: dict[str, int] = {}
+
+    def fails(t, length, sess):
+        """A long session that fits nowhere is retried as two shorter ones before giving up."""
+        if length >= 60:
+            half = _ceil5(length // 2)
+            sess[:0] = [half, length - half]
+        else:
+            unplaced[t["title"]] = unplaced.get(t["title"], 0) + length
+
     while any(q[1] for q in queues):
         for t, sess in queues:
             if not sess:
@@ -107,13 +116,17 @@ def greedy_schedule(existing, tasks, days, ws, we, buffer=10, prefer="morning"):
                     new.append(blk)
                     break
             else:
-                unplaced[t["title"]] = unplaced.get(t["title"], 0) + length
+                fails(t, length, sess)
     return new, unplaced
 
 
-def validate_ai_blocks(raw, existing, tasks, days, ws, we):
-    """Keep only AI blocks that are valid, inside the window and conflict-free."""
+def validate_ai_blocks(raw, existing, tasks, days, ws, we, buffer=0):
+    """Keep only AI blocks that are inside the window, leave the break free and don't exceed the task's hours.
+
+    Over-long blocks are shortened: to 1.5x the requested session and to the time the task still needs.
+    """
     by_title = {t["title"].strip().lower(): t for t in tasks}
+    left = {t["title"]: int(t["minutes"]) for t in tasks}
     accepted: list[dict] = []
     if not isinstance(raw, list):
         return accepted
@@ -124,8 +137,12 @@ def validate_ai_blocks(raw, existing, tasks, days, ws, we):
         task = by_title.get(str(it.get("title", "")).strip().lower())
         if not (d and d in days and s is not None and e is not None and task) or e <= s or s < ws or e > we:
             continue
-        if any(b["day"] == d and s < b["end"] and b["start"] < e for b in existing + accepted):
+        e = min(e, s + left[task["title"]], s + int(1.5 * max(int(task.get("session", 60)), 20)))
+        if e - s < min(20, int(task["minutes"])):
             continue
+        if any(b["day"] == d and s < b["end"] + buffer and b["start"] < e + buffer for b in existing + accepted):
+            continue
+        left[task["title"]] -= e - s
         accepted.append(dict(day=d, start=s, end=e, title=task["title"], cat=task["priority"]))
     return accepted
 
@@ -137,9 +154,33 @@ def remaining_tasks(tasks, placed):
     out = []
     for t in tasks:
         left = int(t["minutes"]) - done.get(t["title"], 0)
-        if left >= 20:
+        if left > 0:
             out.append(dict(t, minutes=left))
     return out
+
+
+def place_break(fixed, day, start, end, title="Lunch") -> dict | None:
+    """Daily break at the wished time, or the nearest free time within 90 minutes; None if the day is too full."""
+    length, blocks = end - start, [b for b in fixed if b["day"] == day]
+    for shift in sorted(range(-90, 91, 5), key=lambda x: (abs(x), x < 0)):
+        s, e = start + shift, end + shift
+        if s >= 0 and e <= 24 * 60 and not any(s < b["end"] and b["start"] < e for b in blocks):
+            return dict(day=day, start=s, end=s + length, title=title, cat="break")
+    return None
+
+
+def merge_tasks(tasks):
+    """Rows with the same title become one task (hours added, highest priority kept)."""
+    out: dict[str, dict] = {}
+    for t in tasks:
+        key = t["title"].strip().lower()
+        if key in out:
+            o = out[key]
+            o["minutes"] += t["minutes"]
+            o["priority"] = min(o["priority"], t["priority"], key=lambda p: PRIO.get(p, 1))
+        else:
+            out[key] = dict(t)
+    return list(out.values())
 
 
 def find_conflicts(blocks) -> list[str]:
@@ -161,7 +202,7 @@ def grid_html(blocks, days, ws, we, step=30) -> str:
     css = ("<style>.tt{border-collapse:collapse;width:100%;font-size:.8rem;table-layout:fixed}"
            ".tt th{background:#4f46e5;color:#fff;padding:6px}.tt td{border:1px solid rgba(128,128,128,.25);"
            "height:26px;padding:2px 4px;vertical-align:top}.tt td.tm{width:52px;font-size:.7rem;opacity:.7;"
-           "text-align:right}.tt td.b{color:#fff;border-radius:6px;font-weight:600;line-height:1.15}</style>")
+           "text-align:right}.tt td.b{unicode-bidi:plaintext;color:#fff;border-radius:6px;font-weight:600;line-height:1.15}</style>")
     out = [css, "<div style='overflow-x:auto'><table class='tt' style='min-width:620px'><tr><th></th>" + "".join(f"<th>{d}</th>" for d in days) + "</tr>"]
     for ri, t in enumerate(rows):
         tr = [f"<td class='tm'>{fmt(t) if t % 60 == 0 else ''}</td>"]
@@ -188,6 +229,17 @@ def _ics_escape(s: str) -> str:
     return s.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", "\\n")
 
 
+def _fold(line: str) -> str:
+    """Calendar files allow 75 bytes a line; longer ones continue on the next line after a space."""
+    out, cur = [], ""
+    for ch in line:
+        if len((cur + ch).encode()) > 73:
+            out.append(cur)
+            cur = " "
+        cur += ch
+    return "\r\n".join(out + [cur])
+
+
 def ics_text(blocks, weeks: int = 16, today: date | None = None) -> str:
     today = today or date.today()
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -201,6 +253,9 @@ def ics_text(blocks, weeks: int = 16, today: date | None = None) -> str:
         lines += ["BEGIN:VEVENT", f"UID:{uuid.uuid4()}@studentstackpro", f"DTSTAMP:{stamp}",
                   f"DTSTART:{ds:%Y%m%dT%H%M%S}", f"DTEND:{de:%Y%m%dT%H%M%S}",
                   f"RRULE:FREQ=WEEKLY;BYDAY={codes[idx]};COUNT={weeks}",
-                  f"SUMMARY:{_ics_escape(b['title'])}", "END:VEVENT"]
+                  f"SUMMARY:{_ics_escape(b['title'])}"]
+        if b["cat"] != "break":
+            lines += ["BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:Reminder", "TRIGGER:-PT10M", "END:VALARM"]
+        lines.append("END:VEVENT")
     lines.append("END:VCALENDAR")
-    return "\r\n".join(lines) + "\r\n"
+    return "\r\n".join(_fold(x) for x in lines) + "\r\n"
